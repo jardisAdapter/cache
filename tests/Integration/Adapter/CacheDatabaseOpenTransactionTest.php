@@ -15,9 +15,10 @@ use PHPUnit\Framework\TestCase;
  * transaction helper).
  *
  * Failure cases: a second CacheDatabase on the same PDO points at a table that does not
- * exist, so each write/delete command fails on every database regardless of its SQL
- * dialect. The command reports false; the caller's transaction must stay usable — a
- * second row is inserted and both rows are committed.
+ * exist, so each command fails on every database regardless of its SQL dialect. A
+ * write/delete command reports false, get() returns the default and has() returns false;
+ * the caller's transaction must stay usable — a second row is inserted and both rows are
+ * committed.
  *
  * Success cases: an entry written inside the caller's transaction follows that
  * transaction — gone after rollBack(), present after commit().
@@ -66,6 +67,21 @@ class CacheDatabaseOpenTransactionTest extends TestCase
         return $cases;
     }
 
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function reads(): array
+    {
+        $cases = [];
+        foreach (array_keys(self::databases()) as $database) {
+            foreach (['get', 'has'] as $read) {
+                $cases[$database . ' ' . $read] = [$database, $read];
+            }
+        }
+
+        return $cases;
+    }
+
     #[DataProvider('failingCommands')]
     public function testFailingCacheCommandLeavesOuterTransactionUsable(string $database, string $command): void
     {
@@ -87,6 +103,52 @@ class CacheDatabaseOpenTransactionTest extends TestCase
         $pdo->commit();
 
         $this->assertSame([1, 2], $this->probeIds($pdo));
+    }
+
+    #[DataProvider('reads')]
+    public function testFailingReadLeavesOuterTransactionUsable(string $database, string $read): void
+    {
+        $pdo = $this->open($database);
+        $broken = new CacheDatabase($pdo, self::MISSING_TABLE);
+
+        $pdo->beginTransaction();
+        $this->insertProbe($pdo, 1);
+
+        match ($read) {
+            'get' => $this->assertSame('fallback', $broken->get('key', 'fallback'), 'get() must return the default'),
+            'has' => $this->assertFalse($broken->has('key'), 'has() on a missing table must report false'),
+        };
+
+        $this->insertProbe($pdo, 2);
+        $pdo->commit();
+
+        $this->assertSame([1, 2], $this->probeIds($pdo));
+    }
+
+    /**
+     * The expired entry is removed by delete() after the read has finished; the read and the
+     * delete both join the caller's transaction and the transaction commits.
+     */
+    #[DataProvider('reads')]
+    public function testExpiredEntryReadInTransactionIsRemovedAndOuterTransactionCommits(
+        string $database,
+        string $read
+    ): void {
+        $pdo = $this->open($database);
+        $cache = new CacheDatabase($pdo);
+        $this->assertTrue($cache->set('key', 'value'), 'set() must store the entry');
+        $pdo->exec('UPDATE cache SET expires_at = 1');
+
+        $pdo->beginTransaction();
+        match ($read) {
+            'get' => $this->assertSame('fallback', $cache->get('key', 'fallback'), 'expired entry: default'),
+            'has' => $this->assertFalse($cache->has('key'), 'expired entry: false'),
+        };
+        $this->insertProbe($pdo, 1);
+        $pdo->commit();
+
+        $this->assertSame([1], $this->probeIds($pdo));
+        $this->assertSame(0, (int) $pdo->query('SELECT COUNT(*) FROM cache')->fetchColumn());
     }
 
     #[DataProvider('databases')]
