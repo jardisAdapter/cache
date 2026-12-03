@@ -17,12 +17,22 @@ services:
       - XDEBUG_CLIENT_HOST=${XDEBUG_CLIENT_HOST:-host.docker.internal}
       - XDEBUG_CLIENT_PORT=${XDEBUG_CLIENT_PORT:-9003}
       - XDEBUG_LOG_LEVEL=${XDEBUG_LOG_LEVEL:-0}
+      - POSTGRES_HOST=${POSTGRES_HOST:-postgres}
+      - POSTGRES_DB=${POSTGRES_DB:-cache}
+      - POSTGRES_USER=${POSTGRES_USER:-cache}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-cache}
+      - MARIADB_HOST=${MARIADB_HOST:-mariadb}
+      - MARIADB_DATABASE=${MARIADB_DATABASE:-cache}
+      - MARIADB_USER=${MARIADB_USER:-cache}
+      - MARIADB_PASSWORD=${MARIADB_PASSWORD:-cache}
     volumes:
       - ../:/app
     ports:
       - ${XDEBUG_CLIENT_PORT:-9003}:9003
     depends_on:
       - redis
+      - postgres
+      - mariadb
     networks:
       - cache-network
 
@@ -34,6 +44,40 @@ services:
     command: redis-server --save "" --appendonly no
     networks:
       - cache-network
+
+  postgres:
+    image: postgres:${POSTGRES_VERSION:-18-alpine}
+    networks:
+      - cache-network
+    ports:
+      - "${POSTGRES_PORT:-5443}:5432"
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB:-cache}
+      - POSTGRES_USER=${POSTGRES_USER:-cache}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-cache}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mariadb:
+    image: mariadb:${MARIADB_VERSION:-11.8}
+    networks:
+      - cache-network
+    ports:
+      - "${MARIADB_PORT:-3318}:3306"
+    environment:
+      - MARIADB_DATABASE=${MARIADB_DATABASE:-cache}
+      - MARIADB_USER=${MARIADB_USER:-cache}
+      - MARIADB_PASSWORD=${MARIADB_PASSWORD:-cache}
+      - MARIADB_ROOT_PASSWORD=${MARIADB_ROOT_PASSWORD:-cache}
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
 
 networks:
   cache-network:
