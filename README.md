@@ -84,7 +84,7 @@ $cache = new Cache([
 
 ### Open transaction
 
-`CacheDatabase` may share the PDO of your application and run inside a transaction you opened. While `PDO::inTransaction()` is true, every write or delete command — `set()`, `delete()`, `clear()`, `cleanExpired()` — runs inside a savepoint. If the command fails, it is rolled back to that savepoint and reports `false`; your transaction stays usable (on PostgreSQL a failed statement would otherwise abort it). A successful command becomes part of your transaction: `commit()` keeps the entry, `rollBack()` takes it with it. Without an open transaction no savepoint is set. Reads (`get()`, `has()`) run without a savepoint.
+`CacheDatabase` may share the PDO of your application and run inside a transaction you opened. While `PDO::inTransaction()` is true, every write or delete command — `set()`, `delete()`, `clear()`, `cleanExpired()` — runs inside a savepoint. If the command fails, it is rolled back to that savepoint and reports `false`; your transaction stays usable (on PostgreSQL a failed statement would otherwise abort it). A successful command becomes part of your transaction: `commit()` keeps the entry, `rollBack()` takes it with it. Without an open transaction no savepoint is set. Reads (`get()`, `has()`) run without a savepoint: a failing read (e.g. missing table) is not isolated and, on PostgreSQL, aborts your transaction. With a layer in front of the database layer (e.g. `CACHE_LAYERS=memory,db` or an `apcu` layer), `rollBack()` only removes the database row; the front layer keeps the entry until it expires or the process ends.
 
 ```php
 $pdo->beginTransaction();
