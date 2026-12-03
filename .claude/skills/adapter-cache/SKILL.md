@@ -91,7 +91,8 @@ $cache = new Cache();   // internal NullCache, all ops no-op, returns true/defau
 ## OPEN TRANSACTION
 - While `PDO::inTransaction()` is true, `set()`, `delete()`, `clear()`, `cleanExpired()` run inside a savepoint. Failure → `ROLLBACK TO SAVEPOINT`, returns `false`, the caller's transaction stays usable (PostgreSQL would abort it otherwise).
 - Success joins the caller's transaction: outer `commit()` keeps the entry, outer `rollBack()` takes it with it.
-- No open transaction → no savepoint. Reads (`get()`, `has()`) never use a savepoint — a failing read aborts an open PostgreSQL transaction.
+- Reads (`get()`, `has()`) run inside a savepoint as well: a failing read returns `$default` / `false`, the caller's transaction stays usable. An expired hit is deleted after the read's savepoint is released (no nesting).
+- No open transaction → no savepoint.
 - A front layer (memory/apcu) is not transactional: outer `rollBack()` removes only the db row; the front layer keeps the entry until TTL/process end.
 
 ```php

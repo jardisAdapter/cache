@@ -24,8 +24,9 @@ use PDOException;
  *
  * The SQL dialect is determined on the first set(), never on construction; an unsupported
  * PDO driver throws UnsupportedDatabaseDriverException from set(). When the caller holds an
- * open transaction on the PDO, set(), delete(), clear() and cleanExpired() run inside a
- * savepoint: a failing command reports false and leaves the caller's transaction usable.
+ * open transaction on the PDO, every query — set(), delete(), clear(), cleanExpired() and the
+ * reads of get() and has() — runs inside a savepoint: a failing write reports false, a failing
+ * read returns the default (get()) or false (has()), and the caller's transaction stays usable.
  * On PostgreSQL, set() refuses a value whose serialized form contains a NUL byte (false).
  */
 class CacheDatabase extends AbstractCache
@@ -102,11 +103,7 @@ class CacheDatabase extends AbstractCache
                     FROM {$this->cacheTable}
                     WHERE {$this->cacheKeyField} = :key";
 
-            $stmt = $pdo->prepare($sql);
-            $stmt->bindParam(':key', $hashedKey, PDO::PARAM_STR);
-            $stmt->execute();
-
-            $result = $stmt->fetch(PDO::FETCH_ASSOC);
+            $result = ($this->runInSavepoint)($pdo, $this->fetchRow($pdo, $sql, $hashedKey));
 
             if (!$result) {
                 return $default;
@@ -239,11 +236,7 @@ class CacheDatabase extends AbstractCache
                     FROM {$this->cacheTable}
                     WHERE {$this->cacheKeyField} = :key";
 
-            $stmt = $pdo->prepare($sql);
-            $stmt->bindParam(':key', $hashedKey, PDO::PARAM_STR);
-            $stmt->execute();
-
-            $result = $stmt->fetch(PDO::FETCH_ASSOC);
+            $result = ($this->runInSavepoint)($pdo, $this->fetchRow($pdo, $sql, $hashedKey));
 
             if (!$result) {
                 return false;
@@ -280,6 +273,23 @@ class CacheDatabase extends AbstractCache
         } catch (PDOException $e) {
             return false;
         }
+    }
+
+    /**
+     * The read of one row by its hashed key, as a command for RunInSavepoint. The caller
+     * evaluates the row (expiry, delete()) only after the savepoint has been released.
+     *
+     * @return Closure(): (array<string, mixed>|false) the row by column name, false when there is none
+     */
+    private function fetchRow(PDO $pdo, string $sql, string $hashedKey): Closure
+    {
+        return static function () use ($pdo, $sql, $hashedKey): array|false {
+            $stmt = $pdo->prepare($sql);
+            $stmt->bindValue(':key', $hashedKey, PDO::PARAM_STR);
+            $stmt->execute();
+
+            return $stmt->fetch(PDO::FETCH_ASSOC);
+        };
     }
 
     /**
