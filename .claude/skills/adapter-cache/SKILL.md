@@ -79,12 +79,26 @@ $cache = new Cache();   // internal NullCache, all ops no-op, returns true/defau
 - Keys: SHA-256 hashed, prefixed with namespace.
 - `clear()` only affects keys with matching namespace prefix.
 
-## DATABASE SCHEMA
-```sql
-CREATE TABLE cache (cache_key TEXT PRIMARY KEY, cache_value TEXT NOT NULL, expires_at INTEGER);
-CREATE INDEX idx_cache_expires_at ON cache(expires_at);
+## DATABASE LAYER
+- Drivers: PDO `pgsql`, `mysql` (MySQL/MariaDB), `sqlite`. Schema files: `resources/sql/{pgsql,mysql,sqlite}.sql` (table `cache`: `cache_key` PK, `cache_value`, `expires_at` Unix seconds or NULL, index on `expires_at`).
+- Driver checked on the first `set()`, never on construction; unknown driver → `UnsupportedDatabaseDriverException` thrown from `set()` (earlier versions: `false`).
+- Write: PostgreSQL `INSERT … ON CONFLICT (key) DO UPDATE`, MySQL/MariaDB and SQLite `REPLACE INTO`.
+- PostgreSQL table is `UNLOGGED`: empty after a server crash, not replicated to standbys.
+- MySQL/MariaDB: key = namespace + 64-char hash in `VARCHAR(255)` → namespace ≤ 191 characters.
+- NUL limit on PostgreSQL: `TEXT` cannot hold a NUL byte; a `serialize()` fallback value may contain one (e.g. `"\0"` next to `INF`, binary data). `set()` returns false on PostgreSQL when the serialized value contains a NUL byte; a previous value stays. No `BYTEA` variant.
+- `$cacheDb->cleanExpired()` deletes expired rows; `get()`/`has()` only remove the entry they hit. Nothing schedules `cleanExpired()` — it needs a caller (cron, scheduler, worker).
+
+## OPEN TRANSACTION
+- While `PDO::inTransaction()` is true, `set()`, `delete()`, `clear()`, `cleanExpired()` run inside a savepoint. Failure → `ROLLBACK TO SAVEPOINT`, returns `false`, the caller's transaction stays usable (PostgreSQL would abort it otherwise).
+- Success joins the caller's transaction: outer `commit()` keeps the entry, outer `rollBack()` takes it with it.
+- No open transaction → no savepoint. Reads (`get()`, `has()`) never use a savepoint.
+
+```php
+$pdo->beginTransaction();
+$cache = new CacheDatabase($pdo, namespace: 'orders');
+$cache->set('order:42', ['status' => 'paid']);   // false on failure, $pdo transaction still usable
+$pdo->rollBack();                                 // entry gone as well
 ```
-`$cacheDb->cleanExpired()` — deletes expired rows.
 
 ## EXCEPTIONS
 | Exception | Trigger |
@@ -92,6 +106,7 @@ CREATE INDEX idx_cache_expires_at ON cache(expires_at);
 | `JardisAdapter\Cache\Exception\InvalidArgumentException` | Empty/whitespace key in `hash()` |
 | `RedisException` | Caught → returns `$default` / `false` |
 | `PDOException` | Caught → returns `$default` / `false` |
+| `JardisAdapter\Cache\Exception\UnsupportedDatabaseDriverException` | `CacheDatabase::set()` on a PDO driver other than pgsql/mysql/sqlite — not caught |
 
 Graceful degradation: failed ops return `false`.
 

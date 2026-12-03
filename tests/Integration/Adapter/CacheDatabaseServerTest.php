@@ -157,8 +157,11 @@ class CacheDatabaseServerTest extends TestCase
 
     /**
      * A value json_encode() rejects (INF) falls back to serialize(); here the serialized
-     * form carries a NUL byte. The case records what each server does with it — the
-     * expectation is the PSR-16 round trip. No BYTEA column is built for it (D17).
+     * form carries a NUL byte. No BYTEA column is built for it (D17).
+     *
+     * Leiter NUL-Fall pg 2026-12-03: pdo_pgsql cuts a TEXT value at the NUL byte without an
+     * error, so on PostgreSQL set() refuses the value (false), writes nothing and keeps a
+     * previous value. MariaDB stores it unshortened — the PSR-16 round trip.
      */
     #[DataProvider('servers')]
     public function testNonJsonValueWithNulByteRoundTrips(string $database): void
@@ -166,6 +169,19 @@ class CacheDatabaseServerTest extends TestCase
         $pdo = $this->open($database);
         $cache = new CacheDatabase($pdo);
         $value = ['text' => "a\0b", 'number' => INF];
+
+        if ($database === 'pgsql') {
+            $this->assertFalse($cache->set('binary', $value), 'set() must refuse a value PostgreSQL would cut');
+            $this->assertSame(0, (int) $pdo->query('SELECT COUNT(*) FROM cache')->fetchColumn());
+            $this->assertFalse($cache->has('binary'));
+            $this->assertSame('default', $cache->get('binary', 'default'));
+
+            $this->assertTrue($cache->set('binary', 'previous'), 'set() must store the entry');
+            $this->assertFalse($cache->set('binary', $value), 'set() must refuse a value PostgreSQL would cut');
+            $this->assertSame('previous', $cache->get('binary'), 'a refused set() must keep the previous value');
+
+            return;
+        }
 
         $this->assertTrue($cache->set('binary', $value), 'set() must store the entry');
 

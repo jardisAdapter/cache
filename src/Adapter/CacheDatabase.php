@@ -5,17 +5,28 @@ declare(strict_types=1);
 namespace JardisAdapter\Cache\Adapter;
 
 use Closure;
+use JardisAdapter\Cache\Data\DialectCapabilities;
+use JardisAdapter\Cache\Exception\UnsupportedDatabaseDriverException;
+use JardisAdapter\Cache\Handler\Database\DetectDialect;
+use JardisAdapter\Cache\Handler\Database\RunInSavepoint;
+use JardisAdapter\Cache\Handler\Database\SelectDialectStrategy;
 use PDO;
 use PDOException;
 
 /**
- * Database-based cache implementation using PDO.
+ * Database-based cache implementation using PDO (PostgreSQL, MySQL/MariaDB, SQLite).
  *
  * Takes either a ready PDO handle or a provider `Closure(): PDO`. A provider is
  * invoked lazily on the first cache access (including getConnection()) and its
  * result is reused afterwards; construction never calls it. An exception thrown by
  * the provider is not swallowed by the graceful degradation of the cache methods,
  * it reaches the caller unchanged (and the provider is called again on the next access).
+ *
+ * The SQL dialect is determined on the first set(), never on construction; an unsupported
+ * PDO driver throws UnsupportedDatabaseDriverException from set(). When the caller holds an
+ * open transaction on the PDO, set(), delete(), clear() and cleanExpired() run inside a
+ * savepoint: a failing command reports false and leaves the caller's transaction usable.
+ * On PostgreSQL, set() refuses a value whose serialized form contains a NUL byte (false).
  */
 class CacheDatabase extends AbstractCache
 {
@@ -25,6 +36,10 @@ class CacheDatabase extends AbstractCache
     private string $cacheKeyField;
     private string $cacheValueField;
     private string $cacheExpiresAt;
+    private ?DialectCapabilities $capabilities = null;
+    private DetectDialect $detectDialect;
+    private SelectDialectStrategy $selectDialectStrategy;
+    private RunInSavepoint $runInSavepoint;
 
     /**
      * @param PDO|Closure(): PDO $pdo connected handle or lazy provider
@@ -43,6 +58,14 @@ class CacheDatabase extends AbstractCache
         $this->cacheKeyField = $cacheKeyField ?? 'cache_key';
         $this->cacheValueField = $cacheValueField ?? 'cache_value';
         $this->cacheExpiresAt = $cacheExpiresAt ?? 'expires_at';
+        $this->detectDialect = new DetectDialect();
+        $this->selectDialectStrategy = new SelectDialectStrategy(
+            $this->cacheTable,
+            $this->cacheKeyField,
+            $this->cacheValueField,
+            $this->cacheExpiresAt
+        );
+        $this->runInSavepoint = new RunInSavepoint();
     }
 
     /**
@@ -102,15 +125,20 @@ class CacheDatabase extends AbstractCache
     }
 
     /**
+     * set() returns false on PostgreSQL when the serialized value contains a NUL byte;
+     * a previous value stays.
+     *
      * @param string $key
      * @param mixed $value
      * @param int|\DateInterval|null $ttl
      * @return bool
      * @throws \JardisAdapter\Cache\Exception\InvalidArgumentException
+     * @throws UnsupportedDatabaseDriverException if the PDO driver is none of pgsql, mysql, sqlite
      */
     public function set(string $key, mixed $value, null|int|\DateInterval $ttl = null): bool
     {
         $pdo = $this->getConnection();
+        $capabilities = $this->capabilities($pdo);
         try {
             $expiresAt = $this->ttl($ttl);
 
@@ -121,24 +149,26 @@ class CacheDatabase extends AbstractCache
 
             $hashedKey = $this->hash($key);
             $encodedValue = $this->encode($value);
-
-            // Note: REPLACE INTO is SQLite/MySQL specific. PostgreSQL would need
-            // INSERT ... ON CONFLICT DO UPDATE. Add a dedicated adapter if needed.
-            $sql = "REPLACE INTO {$this->cacheTable}
-                    ({$this->cacheKeyField}, {$this->cacheValueField}, {$this->cacheExpiresAt})
-                    VALUES (:key, :value, :expires_at)";
-
-            $stmt = $pdo->prepare($sql);
-            $stmt->bindParam(':key', $hashedKey, PDO::PARAM_STR);
-            $stmt->bindParam(':value', $encodedValue, PDO::PARAM_STR);
-
-            if ($expiresAt !== null) {
-                $stmt->bindParam(':expires_at', $expiresAt, PDO::PARAM_INT);
-            } else {
-                $stmt->bindValue(':expires_at', null, PDO::PARAM_NULL);
+            if (!($capabilities->accepts)($encodedValue)) {
+                return false;
             }
+            $sql = $capabilities->upsertSql;
 
-            return $stmt->execute();
+            return ($this->runInSavepoint)(
+                $pdo,
+                static function () use ($pdo, $sql, $hashedKey, $encodedValue, $expiresAt): bool {
+                    $stmt = $pdo->prepare($sql);
+                    $stmt->bindValue(':key', $hashedKey, PDO::PARAM_STR);
+                    $stmt->bindValue(':value', $encodedValue, PDO::PARAM_STR);
+                    $stmt->bindValue(
+                        ':expires_at',
+                        $expiresAt,
+                        $expiresAt === null ? PDO::PARAM_NULL : PDO::PARAM_INT
+                    );
+
+                    return $stmt->execute();
+                }
+            );
         } catch (PDOException $e) {
             return false;
         }
@@ -157,12 +187,12 @@ class CacheDatabase extends AbstractCache
 
             $sql = "DELETE FROM {$this->cacheTable} WHERE {$this->cacheKeyField} = :key";
 
-            $stmt = $pdo->prepare($sql);
-            $stmt->bindParam(':key', $hashedKey, PDO::PARAM_STR);
+            return ($this->runInSavepoint)($pdo, static function () use ($pdo, $sql, $hashedKey): bool {
+                $stmt = $pdo->prepare($sql);
+                $stmt->bindValue(':key', $hashedKey, PDO::PARAM_STR);
 
-            $stmt->execute();
-
-            return true;
+                return $stmt->execute();
+            });
         } catch (PDOException $e) {
             return false;
         }
@@ -176,18 +206,19 @@ class CacheDatabase extends AbstractCache
         $pdo = $this->getConnection();
         try {
             $namespace = $this->namespace();
+            $table = $this->cacheTable;
+            $keyField = $this->cacheKeyField;
 
-            if (empty($namespace)) {
-                $sql = "DELETE FROM {$this->cacheTable}";
-                $stmt = $pdo->prepare($sql);
-            } else {
-                $sql = "DELETE FROM {$this->cacheTable} WHERE {$this->cacheKeyField} LIKE :namespace";
-                $stmt = $pdo->prepare($sql);
-                $namespacePattern = $namespace . '%';
-                $stmt->bindParam(':namespace', $namespacePattern, PDO::PARAM_STR);
-            }
+            return ($this->runInSavepoint)($pdo, static function () use ($pdo, $namespace, $table, $keyField): bool {
+                if (empty($namespace)) {
+                    return $pdo->prepare("DELETE FROM {$table}")->execute();
+                }
 
-            return $stmt->execute();
+                $stmt = $pdo->prepare("DELETE FROM {$table} WHERE {$keyField} LIKE :namespace");
+                $stmt->bindValue(':namespace', $namespace . '%', PDO::PARAM_STR);
+
+                return $stmt->execute();
+            });
         } catch (PDOException $e) {
             return false;
         }
@@ -236,16 +267,28 @@ class CacheDatabase extends AbstractCache
         try {
             $currentTime = time();
 
-            $sql = "DELETE FROM {$this->cacheTable} 
-                    WHERE {$this->cacheExpiresAt} IS NOT NULL 
+            $sql = "DELETE FROM {$this->cacheTable}
+                    WHERE {$this->cacheExpiresAt} IS NOT NULL
                     AND {$this->cacheExpiresAt} <= :current_time";
 
-            $stmt = $pdo->prepare($sql);
-            $stmt->bindParam(':current_time', $currentTime, PDO::PARAM_INT);
+            return ($this->runInSavepoint)($pdo, static function () use ($pdo, $sql, $currentTime): bool {
+                $stmt = $pdo->prepare($sql);
+                $stmt->bindValue(':current_time', $currentTime, PDO::PARAM_INT);
 
-            return $stmt->execute();
+                return $stmt->execute();
+            });
         } catch (PDOException $e) {
             return false;
         }
+    }
+
+    /**
+     * The dialect-specific building blocks of the connection, determined once on first use.
+     *
+     * @throws UnsupportedDatabaseDriverException
+     */
+    private function capabilities(PDO $pdo): DialectCapabilities
+    {
+        return $this->capabilities ??= ($this->selectDialectStrategy)(($this->detectDialect)($pdo));
     }
 }

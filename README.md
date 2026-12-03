@@ -68,6 +68,34 @@ $cache = new Cache([
 ]);
 ```
 
+## Database Layer
+
+`CacheDatabase` works on PostgreSQL, MySQL/MariaDB and SQLite. Create the cache table from the schema file for your database in `resources/sql/` (`pgsql.sql`, `mysql.sql`, `sqlite.sql`); custom table and column names go into the constructor.
+
+- **Supported drivers** — the PDO drivers `pgsql`, `mysql` (MySQL and MariaDB) and `sqlite`. The driver is checked on the first `set()`, never on construction. An unknown driver throws `JardisAdapter\Cache\Exception\UnsupportedDatabaseDriverException` from `set()` (behaviour change: earlier versions reported `false` from the failing `REPLACE INTO`).
+- **PostgreSQL `UNLOGGED`** — `pgsql.sql` creates an `UNLOGGED` table: no write-ahead log, so the cache is empty after a server crash and is not replicated to standby servers.
+- **MySQL/MariaDB namespace length** — a stored key is the namespace plus a 64-character hash in a `VARCHAR(255)` column, so the namespace must not exceed 191 characters.
+- **PostgreSQL and NUL bytes** — `cache_value` is `TEXT`, which cannot hold a NUL byte. A value JSON cannot encode falls back to `serialize()`; that form may contain a NUL byte (for example a string with `"\0"` next to `INF`, or binary data). `set()` returns false on PostgreSQL when the serialized value contains a NUL byte; a previous value stays. No `BYTEA` variant is offered.
+- **Expired rows** — `get()`/`has()` remove an expired entry they hit; other expired rows stay until something calls `cleanExpired()`. The package does not schedule it — give it a caller (cron job, scheduler, worker).
+
+```php
+(new CacheDatabase($pdo, namespace: 'orders'))->cleanExpired();
+```
+
+### Open transaction
+
+`CacheDatabase` may share the PDO of your application and run inside a transaction you opened. While `PDO::inTransaction()` is true, every write or delete command — `set()`, `delete()`, `clear()`, `cleanExpired()` — runs inside a savepoint. If the command fails, it is rolled back to that savepoint and reports `false`; your transaction stays usable (on PostgreSQL a failed statement would otherwise abort it). A successful command becomes part of your transaction: `commit()` keeps the entry, `rollBack()` takes it with it. Without an open transaction no savepoint is set. Reads (`get()`, `has()`) run without a savepoint.
+
+```php
+$pdo->beginTransaction();
+$cache = new CacheDatabase($pdo, namespace: 'orders');
+
+$pdo->prepare('UPDATE orders SET status = :status WHERE id = :id')->execute(['status' => 'paid', 'id' => 42]);
+$cache->set('order:42', ['status' => 'paid']);   // false on failure, the transaction stays usable
+
+$pdo->rollBack();   // the cache entry is gone as well
+```
+
 ## Advanced Usage
 
 ```php
